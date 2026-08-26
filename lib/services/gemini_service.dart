@@ -1,10 +1,16 @@
 import 'dart:convert';
-import 'dart:io';
+import 'package:http/http.dart' as http;
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 
 class GeminiService {
-  // Masukkan API Key Groq Anda di sini
-  static const String _apiKey =
-      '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';
+  // 🔑 Ambil API Key Groq secara aman dari file .env
+  static String get _groqApiKey => dotenv.env['GROQ_API_KEY'] ?? '';
+
+  static const String _groqApiUrl =
+      'https://api.groq.com/openai/v1/chat/completions';
+
+  // 🔴 Model Qwen 27B dari daftar limit aktif Groq kamu
+  static const String _selectedModel = 'qwen/qwen3.8-27b';
 
   // 1. Data Dictionary dari Excel (Kolom Dictionary Menu & Singkatan Abjad)
   static const Map<String, String> dataDictionary = {
@@ -42,12 +48,11 @@ class GeminiService {
     'NMA': 'Nama',
   };
 
-  // 2. Fungsi untuk mengubah singkatan menjadi kata utuh
+  // 2. Pre-processing: Ubah singkatan menjadi kata utuh
   static String preprocessInput(String rawText) {
     String processedText = rawText.toUpperCase();
 
     dataDictionary.forEach((kode, arti) {
-      // Regex \b memastikan hanya kata yang berdiri sendiri yang diganti.
       final regex = RegExp(r'\b' + kode + r'\b');
       processedText = processedText.replaceAll(regex, arti);
     });
@@ -55,14 +60,13 @@ class GeminiService {
     return processedText;
   }
 
+  // 3. METHOD TAB ISYARAT (KASIR TO PELANGGAN - GROQ API)
   static Future<String?> transformToSentence(String rawText) async {
     if (rawText.trim().isEmpty) return null;
 
-    // Jalankan pre-processing: ubah singkatan menjadi kata utuh
     final String translatedText = preprocessInput(rawText);
 
-    // Prompt sistem difokuskan pada perangkaian template kalimat dari Excel
-    final systemInstruction = '''
+    const systemInstruction = '''
 Anda adalah asisten AI untuk Kasir/Barista Tuli di sebuah Cafe. 
 Tugas Anda: Mengubah urutan kata isyarat menjadi kalimat bahasa Indonesia yang natural, luwes, ramah, dan sopan dari sudut pandang Kasir kepada Pelanggan.
 
@@ -111,38 +115,93 @@ Aturan Output:
 Tuliskan HANYA kalimat akhir yang siap dibaca/didengar oleh pelanggan. Tanpa tanda kutip, tanpa penjelasan tambahan, tanpa pengantar.
 ''';
 
-    final userMessage = 'INPUT KASIR: "$translatedText"\nHASIL KALIMAT:';
-
     try {
-      final url = Uri.parse('https://api.groq.com/openai/v1/chat/completions');
-      final request = await HttpClient().postUrl(url);
-
-      request.headers.set('Authorization', 'Bearer $_apiKey');
-      request.headers.contentType = ContentType.json;
-
-      final body = jsonEncode({
-        "model": "llama-3.1-8b-instant",
-        "messages": [
-          {"role": "system", "content": systemInstruction},
-          {"role": "user", "content": userMessage}
-        ],
-        "temperature": 0.2 // Suhu rendah agar AI patuh pada template
-      });
-
-      request.write(body);
-      final response = await request.close();
-      final responseBody = await response.transform(utf8.decoder).join();
+      final response = await http.post(
+        Uri.parse(_groqApiUrl),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $_groqApiKey',
+        },
+        body: jsonEncode({
+          "model": _selectedModel,
+          "messages": [
+            {"role": "system", "content": systemInstruction},
+            {
+              "role": "user",
+              "content": 'INPUT KASIR: "$translatedText"\nHASIL KALIMAT:'
+            }
+          ],
+          "temperature": 0.2
+        }),
+      );
 
       if (response.statusCode == 200) {
-        final data = jsonDecode(responseBody);
-        return data['choices'][0]['message']['content'].toString().trim();
+        final data = jsonDecode(response.body);
+        final result = data['choices']?[0]?['message']?['content'];
+        if (result != null && result.toString().trim().isNotEmpty) {
+          return result.toString().trim();
+        }
       } else {
-        print('Groq HTTP Error: ${response.statusCode} - $responseBody');
-        return 'Maaf, gagal memproses kalimat. Mohon ulangi.';
+        print('Groq API Error: ${response.statusCode} - ${response.body}');
       }
+      return translatedText;
     } catch (e) {
-      print('Groq Exception: $e');
-      return 'Maaf, gagal memproses kalimat. Mohon ulangi.';
+      print('Groq HTTP Exception: $e');
+      return translatedText;
+    }
+  }
+
+  // 4. METHOD TAB SUARA (PELANGGAN TO BARISTA TULI - GROQ API)
+  static Future<String?> transformCustomerVoice(String rawText) async {
+    if (rawText.trim().isEmpty) return null;
+
+    const systemInstruction = '''
+Anda adalah AI perapi transkripsi suara pelanggan di Cafe "Kawan Tuli".
+Tugas Anda: Memperbaiki kata-kata hasil Voice-to-Text yang salah fonetik/salah eja menjadi nama menu resmi kafe yang jelas untuk Kasir/Barista Tuli.
+
+DAFTAR MENU RESMI KAFE:
+- Minuman: Ice Black, Hot Black, Ice Latte, Hot Latte, Ice Aren, Hot Aren, Espresso, Split, Hot Spanish, Ice Spanish, Affogato, Hot Mocha, Ice Mocha, Piccolo, Cappuccino, Silent Coffee, Filter Coffee, Hot Chocolate, Ice Chocolate, Hot Matcha, Ice Matcha, Ice Lychee Tea, Artisan Blend Tea.
+- Food & Snacks: Butter Croissant, Cinnamon Rolls, Chocolate Croissant, Triple Cheese Croissant, Peanut Choco Babka, Salmon En Croute, Lemon Pistachio Croissant, Baso Goreng, Krupuk Udang, Kentang Goreng, Pisang Goreng, Tiramisu, Beef Lasagna, Spaghetti Brulee.
+- Opsi: Hot, Ice, Less Sugar, No Sugar, Less Ice, No Ice, Oatmilk, Fresh Milk.
+
+Aturan Output:
+1. Cocokkan kata fonetik mirip ke menu resmi.
+2. HANYA kembalikan teks hasil perbaikan yang rapi. Tanpa penjelasan tambahan, tanpa tanda kutip.
+''';
+
+    try {
+      final response = await http.post(
+        Uri.parse(_groqApiUrl),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer $_groqApiKey',
+        },
+        body: jsonEncode({
+          "model": _selectedModel,
+          "messages": [
+            {"role": "system", "content": systemInstruction},
+            {
+              "role": "user",
+              "content": 'INPUT SUARA PELANGGAN: "$rawText"\nHASIL PERBAIKAN:'
+            }
+          ],
+          "temperature": 0.1
+        }),
+      );
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        final result = data['choices']?[0]?['message']?['content'];
+        if (result != null && result.toString().trim().isNotEmpty) {
+          return result.toString().trim();
+        }
+      } else {
+        print('Groq API Error: ${response.statusCode} - ${response.body}');
+      }
+      return rawText;
+    } catch (e) {
+      print('Groq HTTP Exception: $e');
+      return rawText;
     }
   }
 }
